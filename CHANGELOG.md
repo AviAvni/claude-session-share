@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Fixed: joining or reading a room failed with "Can't open that room … unrecognized ArtifactData
+  output" once someone else had written in it. Claude Code now puts an authorship note before the
+  data; the plugin skips it.
+
 ## 0.3.0
 
 - The panel renders the host's prompts, Claude's replies, answers and diffs as Markdown.

@@ -1,7 +1,7 @@
 import { atom, read } from 'claude-code'
 import type { Register } from 'claude-code'
 import type { SavedRoom } from '../types'
-import { changesKey, changesLine, clip, isFailure, parseDocs, parseNumstat, redact, slug, toolSummary, versionIn } from './lib'
+import { changesKey, changesLine, clip, isFailure, parseDocs, parseNumstat, redact, slug, toolSummary, versionIn, withoutAuthorshipNote } from './lib'
 import type { Doc, FileChange } from './lib'
 import { ROOM_PAGE } from './page'
 
@@ -149,7 +149,7 @@ const later = ($: any, fn: () => void) => $.clock.after(500, fn)
 
 async function data($: any, args: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
   const r = await $.tool.call({ tool: 'ArtifactData', url: S.room, ...args } as never)
-  const text = String(r.text ?? '')
+  const text = withoutAuthorshipNote(String(r.text ?? ''))
   const ok = !r.deny && !r.isError && !isFailure(text)
   if (!ok) S.lastError = clip(String(r.deny || text.split('\n')[0] || 'ArtifactData failed'), 200)
   return { ok, text }

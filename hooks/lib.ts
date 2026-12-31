@@ -3,6 +3,13 @@
 export type Doc = { id: string; data: Record<string, unknown>; version: number }
 
 /**
+ * Drops the authorship note the tool puts before its answer when someone else
+ * has written in the artifact, so the answer's own first line comes first.
+ */
+export const withoutAuthorshipNote = (text: string): string =>
+  text.replace(/^\s*<artifact-content-authored-by-others\/>[^\n]*(?:\n|$)(?:This (?:artifact|result) includes [^\n]*(?:\n|$))?/i, '')
+
+/**
  * Reads the documents out of an ArtifactData read result. The tool answers in
  * text: a count line, then one JSON document per line between BEGIN/END
  * markers. Anything else is reported, never silently read as "no documents".
