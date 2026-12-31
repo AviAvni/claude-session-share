@@ -23,6 +23,10 @@ jobs:
         run: claude plugin validate .
       - name: Run the plugin's tests
         run: claude plugin test .
+      - name: hooks/version.ts matches plugin.json
+        run: |
+          have="$(node -p "require('./.claude-plugin/plugin.json').version")"
+          grep -qF "VERSION = '$have'" hooks/version.ts || { echo "plugin.json says $have but hooks/version.ts differs"; exit 1; }
       - name: Plugin version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

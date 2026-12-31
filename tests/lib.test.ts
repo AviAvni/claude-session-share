@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { changesKey, changesLine, isFailure, parseDocs, parseNumstat, redact, toolSummary, versionIn, withoutAuthorshipNote } from '../hooks/lib'
+import { branchLine, changesKey, changesLine, isFailure, isNewer, parseBranch, parseDocs, parseNumstat, parseShortstat, redact, toolSummary, versionIn, withoutAuthorshipNote } from '../hooks/lib'
 
 // Outputs captured from the real ArtifactData tool.
 const THREE = `3 documents from collection "events":
@@ -62,6 +62,25 @@ test('summarizes git numstat, including binary files', async () => {
   ])
   expect(changesLine(files)).toBe('3 files changed, +12 −10')
   expect(changesKey(files)).toBe(changesKey([...files].reverse()))
+})
+
+test('reads branch details from git status, with and without an upstream', async () => {
+  const tracked = parseBranch('# branch.oid b5b050f7de1ba43da28d38ee98b106069c140ff5\n# branch.head feat/x\n# branch.upstream origin/feat/x\n# branch.ab +2 -1\n1 .M N... 100644 100644 100644 a b src/a.rs\n')!
+  expect(tracked).toEqual({ name: 'feat/x', commit: 'b5b050f7d', upstream: 'origin/feat/x', ahead: 2, behind: 1 })
+  expect(branchLine({ ...tracked, subject: 'fix parse', base: 'origin/main', commits: 3, committed: parseShortstat(' 4 files changed, 120 insertions(+), 30 deletions(-)\n') })).toBe(
+    'feat/x · 2 to push, 1 to pull (origin/feat/x) · 3 commits on top of origin/main (4 files, +120 −30) · b5b050f7d fix parse',
+  )
+  expect(branchLine(parseBranch('# branch.oid abcdef1234567\n# branch.head local\n')!)).toBe('local · not pushed')
+  expect(branchLine(parseBranch('# branch.oid abcdef1234567\n# branch.head (detached)\n')!)).toBe('detached at abcdef123')
+  expect(parseBranch('# branch.oid (initial)\n# branch.head main\n')).toEqual({ name: 'main', commit: '' })
+  expect(parseBranch('fatal: not a git repository')).toBe(null)
+})
+
+test('compares versions by number and ignores anything else', async () => {
+  expect(isNewer('0.10.0', '0.9.9')).toBe(true)
+  expect(isNewer('0.4.0', '0.4.0')).toBe(false)
+  expect(isNewer('0.3.9', '0.4.0')).toBe(false)
+  expect(isNewer('<html>', '0.4.0')).toBe(false)
 })
 
 test('tool summaries never carry file contents', async () => {

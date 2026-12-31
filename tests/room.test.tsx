@@ -48,7 +48,17 @@ function fakeRoom(seed: Record<string, Record<string, Record<string, any>>> = {}
   return { db, call, docs: (c: string): Array<Record<string, any>> => [...coll(c).entries()].map(([id, r]) => ({ id, ...r.data })) }
 }
 
-function world(on: any, room: ReturnType<typeof fakeRoom>, git: Record<string, string>, artifactList = '', note = '') {
+const ASSET = 'd26b5796055023513c1b0c7412e4a0a3'
+
+function world(on: any, room: ReturnType<typeof fakeRoom>, git: Record<string, string>, artifactList = '', note = '', opts: { refuseUploads?: boolean; published?: string } = {}) {
+  const assets = new Map<string, { path: string; text: string }>()
+  const disk = new Map<string, string>()
+  mock.store(on)
+  on('session.info', () => ({ value: { transcriptPath: '', scratchpadDir: '/scratch' } }))
+  on('http.fetch', () => {
+    if (!opts.published) throw new Error('offline')
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ version: opts.published }) } }
+  })
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, { HOME: '/home/t' })
   const submitted: Array<{ text: string; context?: readonly string[] }> = []
@@ -62,8 +72,11 @@ function world(on: any, room: ReturnType<typeof fakeRoom>, git: Record<string, s
     toasts.push(String(e.text ?? e))
     return { value: undefined }
   })
-  on('fs.write', () => ({ value: undefined }))
-  on('fs.read', () => ({ value: '' }))
+  on('fs.write', (_: any, e: any) => {
+    disk.set(e.path, String(e.data ?? e.content ?? e.text))
+    return { value: undefined }
+  })
+  on('fs.read', (_: any, e: any) => ({ value: disk.get(e.path) ?? [...assets.values()].find(a => a.path === e.path)?.text ?? '' }))
   on('process.run', (_: any, e: any) => ({ value: { exitCode: 0, stdout: git[e.argv.slice(1).join(' ')] ?? '', stderr: '' } }))
   on('prompt.submit', (_: any, e: any) => {
     submitted.push({ text: e.text, context: e.context })
@@ -71,6 +84,16 @@ function world(on: any, room: ReturnType<typeof fakeRoom>, git: Record<string, s
   })
   on('tool.call', (_: any, e: any) => {
     if (e.tool === 'ArtifactData') return { result: {}, text: note + room.call(e) }
+    // Answers in the shape of the real Artifact tool's asset upload and read.
+    if (e.tool === 'Artifact' && e.asset) {
+      if (opts.refuseUploads) return { result: 'Error', isError: true, text: 'the live version does not declare the assets capability' }
+      assets.set(ASSET, { path: e.file_path, text: disk.get(e.file_path) ?? '' })
+      return { result: { asset_upload: { id: ASSET, url: `/_blob/${ASSET}`, size_bytes: 9, content_type: 'text/plain' } }, text: 'Asset uploaded' }
+    }
+    if (e.tool === 'Artifact' && e.action === 'read') {
+      const a = assets.get(e.path)
+      return a ? { result: { asset_read: { id: e.path, path: a.path } }, text: 'Asset saved' } : { result: 'Error', isError: true, text: 'not found' }
+    }
     if (e.tool === 'Artifact' && e.action === 'list') return { result: {}, text: artifactList }
     if (e.tool === 'Artifact') return { result: {}, text: 'Published /x.html at https://claude.ai/artifact/HOSTROOM (Version 1)' }
     return { result: {} }
@@ -78,7 +101,7 @@ function world(on: any, room: ReturnType<typeof fakeRoom>, git: Record<string, s
   const settle = async () => {
     for (let i = 0; i < 6; i++) await clock.advance(2500)
   }
-  return { clock, submitted, toasts, settle }
+  return { clock, submitted, toasts, settle, assets }
 }
 
 const PANE = (surface: 'terminal' | 'desktop' | 'vscode' | 'mobile') => ({
@@ -171,7 +194,7 @@ test('the host approves a diff request; a file outside the published changes is 
   await w.settle()
   const diff = room.docs('events').find(e => e.kind === 'diff')
   expect(diff).toMatchObject({ file: 'src/a.rs' })
-  expect(String(diff?.text)).toMatch(/```diff[\s\S]*\+new/)
+  expect(w.assets.get(diff?.asset?.id)?.text).toMatch(/\+new/)
   expect(room.docs('requests').find(r => r.id === 'r1')?.status).toBe('done')
   expect(room.docs('requests').find(r => r.id === 'r2')?.status).toBe('denied')
   expect(room.docs('events').some(e => e.kind === 'diff' && e.file === '.env')).toBe(false)
@@ -193,3 +216,124 @@ test('rooms lists only my session rooms, from the real list format', async ($, o
   expect(out).toMatch(/artifact\/DDD/)
   expect(out).not.toMatch(/BBB|CCC/)
 })
+
+// ---- shared files, branch details, updates ----
+
+const HOST_GIT = {
+  'config --get user.name': 'Avi\n',
+  'config --get user.email': 'avi@example.com\n',
+  'diff --numstat HEAD': '3\t1\tsrc/a.rs\n',
+  'diff HEAD -- src/a.rs': `@@ -1 +1 @@\n-old\n+password = "hunter2secret"\n${'+line\n'.repeat(3000)}+last\n`,
+  'status --porcelain=v2 --branch --untracked-files=no': '# branch.oid b5b050f7de1ba\n# branch.head feat/x\n# branch.upstream origin/feat/x\n# branch.ab +2 -0\n',
+  'log -1 --format=%s': 'fix parse\n',
+  'symbolic-ref --short refs/remotes/origin/HEAD': 'origin/main\n',
+  'rev-list --count origin/main..HEAD': '3\n',
+  'diff --shortstat origin/main...HEAD': ' 4 files changed, 120 insertions(+), 30 deletions(-)\n',
+}
+const askDiff = (room: ReturnType<typeof fakeRoom>, id = 'r1') =>
+  room.call({ action: 'set', collection: 'requests', doc_id: id, data: { kind: 'diff', sid: 'dvir-1', name: 'Dvir', file: 'src/a.rs', status: 'pending', created: 2_000_000, updated: 2_000_000 } })
+
+test('the change summary carries the branch details', async ($, on) => {
+  const room = fakeRoom()
+  const w = world(on, room, HOST_GIT)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'start' } as never)
+  await w.settle()
+  const ev = room.docs('events').find(e => e.kind === 'changes')
+  expect(ev?.branch).toMatchObject({ name: 'feat/x', ahead: 2, base: 'origin/main', commits: 3 })
+  expect(ev?.text).toMatch(/^1 file changed, \+3 −1 · on feat\/x · 2 to push/)
+  const ui = await $.ui.mount(PANE('vscode'))
+  expect(await ui.find({ type: 'Text', text: /⎇ feat\/x · 2 to push .* 3 commits on top of origin\/main \(4 files, \+120 −30\)/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an approved diff is uploaded whole and redacted as a file, not as text', async ($, on) => {
+  const room = fakeRoom()
+  const w = world(on, room, HOST_GIT)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'start' } as never)
+  await w.settle()
+  askDiff(room)
+  await w.settle()
+  const ui = await $.ui.mount(PANE('vscode'))
+  await ui.press({ key: 'ok-r1' })
+  await w.settle()
+  const ev = room.docs('events').find(e => e.kind === 'diff')!
+  expect(ev.asset?.id).toBe(ASSET)
+  expect(ev.text).not.toMatch(/old|line/)
+  const sent = w.assets.get(ASSET)!
+  expect(sent.path).toBe('/scratch/a.rs.diff.txt')
+  expect(sent.text).toMatch(/\+last/)
+  expect(sent.text).not.toMatch(/hunter2secret/)
+  expect(room.docs('requests').find(r => r.id === 'r1')?.status).toBe('done')
+  await ui.unmount()
+})
+
+test('a paused host uploads nothing until resume', async ($, on) => {
+  const room = fakeRoom()
+  const w = world(on, room, HOST_GIT)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'start' } as never)
+  await w.settle()
+  askDiff(room)
+  await w.settle()
+  await $.command.run({ command: 'session-share', args: 'pause' } as never)
+  const ui = await $.ui.mount(PANE('vscode'))
+  await ui.press({ key: 'ok-r1' })
+  await w.settle()
+  expect(w.assets.size).toBe(0)
+  expect(room.docs('requests').find(r => r.id === 'r1')?.status).toBe('pending')
+  await ui.unmount()
+})
+
+test('a room that does not take files gets the diff as text', async ($, on) => {
+  const room = fakeRoom()
+  const w = world(on, room, HOST_GIT, '', '', { refuseUploads: true })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'start' } as never)
+  await w.settle()
+  askDiff(room)
+  await w.settle()
+  const ui = await $.ui.mount(PANE('vscode'))
+  await ui.press({ key: 'ok-r1' })
+  await w.settle()
+  const ev = room.docs('events').find(e => e.kind === 'diff')!
+  expect(ev.asset).toBeUndefined()
+  expect(ev.text).toMatch(/^```diff[\s\S]*```$/)
+  expect(w.toasts.join('\n')).toMatch(/Sent the diff as text/)
+  await ui.unmount()
+})
+
+const sharedDiff = { meta: { room: { host: 'Avi', closed: false } }, events: { e0000001: { seq: 1, kind: 'diff', file: 'src/a.rs', text: 'Diff of src/a.rs, uploaded', asset: { id: ASSET, size: 9 }, ts: 1 } } }
+
+test('a guest sees the content of an uploaded diff', async ($, on) => {
+  const w = world(on, fakeRoom(sharedDiff), HOST_GIT)
+  w.assets.set(ASSET, { path: '/scratch/saved.txt', text: '-old\n+new\n' })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'join https://claude.ai/artifact/ROOM' } as never)
+  await w.settle()
+  const ui = await $.ui.mount(PANE('vscode'))
+  expect((await ui.find({ type: 'Markdown', text: /Diff of/ }))?.text).toMatch(/```diff\n-old\n\+new/)
+  await ui.unmount()
+})
+
+test('a guest who cannot fetch an uploaded diff gets the room link', async ($, on) => {
+  const w = world(on, fakeRoom(sharedDiff), HOST_GIT)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.command.run({ command: 'session-share', args: 'join https://claude.ai/artifact/ROOM' } as never)
+  await w.settle()
+  const ui = await $.ui.mount(PANE('vscode'))
+  expect((await ui.find({ type: 'Markdown', text: /Diff of/ }))?.text).toMatch(/open it from the room page: https:\/\/claude\.ai\/artifact\/ROOM/)
+  await ui.unmount()
+})
+
+for (const [published, tells] of [['99.0.0', true], ['0.0.1', false], ['', false]] as const) {
+  test(`published version ${published || '(unreachable)'}: ${tells ? 'says so once' : 'says nothing'}`, async ($, on) => {
+    const w = world(on, fakeRoom(), HOST_GIT, '', '', { published })
+    await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+    await w.settle()
+    expect(w.toasts.filter(t => /99\.0\.0 is available/.test(t))).toHaveLength(tells ? 1 : 0)
+    const status = String((await $.command.run({ command: 'session-share', args: 'status' } as never)).text)
+    expect(/claude plugin update session-share@aviavni-plugins/.test(status)).toBe(tells)
+  })
+}

@@ -61,8 +61,10 @@ their sign-in.
 ### What the host shares
 
 - Prompts, Claude's replies, and tool calls (commands and file paths, never file contents).
-- After each turn, which files changed and by how many lines.
+- After each turn, which files changed and by how many lines, and the branch: its name, commits to
+  push and pull, size against origin's default branch, and the last commit's subject.
 - A file's diff only when a guest asks and the host approves, and only for a file in that summary.
+  It is uploaded to the room as a file, which stays there until the room is deleted.
 - Everything is passed through a redactor first (tokens, API keys, passwords, credentials in URLs).
 - `/session-share pause` publishes nothing until `resume`.
 
@@ -76,6 +78,11 @@ their sign-in.
 - A question goes to the asker's own Claude as a normal turn, with the room attached as
   a model-only note; the answer is written back when the turn ends.
 - Display names come from `git config user.name`.
+
+- An approved diff goes to the artifact's asset store, and the event holds only its id. Rooms made
+  before 0.4.0 do not take files, so their diffs are sent as text.
+- Update check: at most every 6 hours the plugin reads its own `plugin.json` from GitHub
+  (`raw.githubusercontent.com`) and sends nothing about you or the session.
 
 ## Limits
 

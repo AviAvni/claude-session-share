@@ -102,6 +102,67 @@ export function changesLine(files: FileChange[]): string {
   return `${files.length} file${files.length === 1 ? '' : 's'} changed, +${add} −${del}`
 }
 
+// ---- git branch details ----------------------------------------------------------
+
+export type BranchInfo = {
+  name: string // '' when HEAD is detached
+  commit: string
+  subject?: string
+  upstream?: string
+  ahead?: number
+  behind?: number
+  /** The default branch on origin, and what this branch has committed on top of it. */
+  base?: string
+  commits?: number
+  committed?: string
+}
+
+/** The header lines of `git status --porcelain=v2 --branch`. */
+export function parseBranch(out: string): BranchInfo | null {
+  const field = (k: string) => new RegExp(`^# branch\\.${k} (.+)$`, 'm').exec(out)?.[1]?.trim()
+  const head = field('head')
+  if (!head) return null
+  const oid = field('oid') ?? ''
+  const ab = /^\+(\d+) -(\d+)$/.exec(field('ab') ?? '')
+  const upstream = field('upstream')
+  return {
+    name: head === '(detached)' ? '' : head,
+    commit: /^[0-9a-f]+$/.test(oid) ? oid.slice(0, 9) : '',
+    ...(upstream ? { upstream } : {}),
+    ...(ab ? { ahead: Number(ab[1]), behind: Number(ab[2]) } : {}),
+  }
+}
+
+/** `git diff --shortstat` as "4 files, +120 −30". */
+export function parseShortstat(out: string): string {
+  const n = (re: RegExp) => Number(re.exec(out)?.[1] ?? 0)
+  const files = n(/(\d+) files? changed/)
+  return files ? `${files} file${files === 1 ? '' : 's'}, +${n(/(\d+) insertion/)} −${n(/(\d+) deletion/)}` : ''
+}
+
+export function branchLine(b: BranchInfo): string {
+  const parts = [b.name || `detached at ${b.commit}`]
+  if (b.upstream && b.ahead !== undefined) {
+    const sync = [b.ahead ? `${b.ahead} to push` : '', b.behind ? `${b.behind} to pull` : ''].filter(Boolean).join(', ')
+    parts.push(sync ? `${sync} (${b.upstream})` : `in sync with ${b.upstream}`)
+  } else if (b.name) parts.push('not pushed')
+  if (b.base && b.commits) parts.push(`${b.commits} commit${b.commits === 1 ? '' : 's'} on top of ${b.base}${b.committed ? ` (${b.committed})` : ''}`)
+  if (b.commit && b.subject) parts.push(`${b.commit} ${b.subject}`)
+  return parts.join(' · ')
+}
+
+// ---- plugin versions ------------------------------------------------------------
+
+/** True when `a` is a later x.y.z than `b`; anything else is not newer. */
+export function isNewer(a: string, b: string): boolean {
+  const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)$/.exec(v)?.slice(1).map(Number)
+  const x = parse(a)
+  const y = parse(b)
+  if (!x || !y) return false
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! > y[i]!
+  return false
+}
+
 // ---- text helpers ---------------------------------------------------------------
 
 export const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)} …` : s)

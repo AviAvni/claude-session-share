@@ -28,9 +28,16 @@ p.note { color:var(--muted); font-size:13px; margin:0; }
   if (!db) { who.textContent = "Sign in to claude.ai to see this room."; return; }
   let events = [], qa = [], people = [];
   const el = (cls, head, body) => { const d = document.createElement("div"); d.className = "row " + cls; const h = document.createElement("div"); h.className = "who"; h.textContent = head; d.append(h, document.createTextNode(body)); return d; };
+  const fileRow = e => { const d = el("", "Diff of " + (e.file || "a file"), ""); const a = document.createElement("a"); a.href = "/_blob/" + e.asset.id; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Open the diff"; d.append(a); return d; };
+  const eventRow = e => {
+    if (e.kind === "diff" && e.asset && /^[0-9a-f]{32}$/.test(e.asset.id)) return fileRow(e);
+    if (e.kind === "tool") return el("tool", "tool · " + (e.name || ""), e.text || "");
+    if (e.kind === "changes") return el("tool", "working tree", [e.text || "", ...(e.files || []).map(f => f.path + "  +" + f.add + " −" + f.del)].join("\n"));
+    return el(e.kind === "user" ? "user" : "", e.kind === "user" ? (e.by || "Host") : "Host's Claude", e.text || "");
+  };
   function draw() {
     const items = [
-      ...events.map(e => ({ ts: e.ts, node: e.kind === "tool" ? el("tool", "tool · " + (e.name || ""), e.text || "") : el(e.kind === "user" ? "user" : "", (e.kind === "user" ? (e.by || "Host") : "Host's Claude"), e.text || "") })),
+      ...events.map(e => ({ ts: e.ts, node: eventRow(e) })),
       ...qa.map(q => ({ ts: q.created, node: el("qa", (q.name || "Teammate") + " asked" + (q.status === "answered" ? "" : " · thinking…"), (q.q || "") + (q.a ? "\n\n" + (q.name || "Their") + "'s Claude: " + q.a : "")) })),
     ].sort((a, b) => a.ts - b.ts);
     feed.replaceChildren(...items.map(i => i.node));

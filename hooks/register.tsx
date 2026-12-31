@@ -1,15 +1,17 @@
 import { atom, read } from 'claude-code'
 import type { Register } from 'claude-code'
 import type { SavedRoom } from '../types'
-import { changesKey, changesLine, clip, isFailure, parseDocs, parseNumstat, redact, slug, toolSummary, versionIn, withoutAuthorshipNote } from './lib'
-import type { Doc, FileChange } from './lib'
+import { branchLine, changesKey, changesLine, clip, isFailure, isNewer, parseBranch, parseDocs, parseNumstat, parseShortstat, redact, slug, toolSummary, versionIn, withoutAuthorshipNote } from './lib'
+import type { BranchInfo, Doc, FileChange } from './lib'
 import { ROOM_PAGE } from './page'
+import { VERSION } from './version'
 
 // session-share: share a Claude Code session through a claude.ai artifact.
 //
 // The room is a private artifact whose database holds:
 //   events/<seq>    the host session's prompts, tool calls, replies, change
-//                   summaries and approved diffs (only the owner writes)
+//                   summaries and approved diffs (only the owner writes);
+//                   a diff's content is a file in the artifact's asset store
 //   meta/room       host name, start time, closed flag (owner)
 //   qa/<id>         questions; each asker's own Claude answers (contributors)
 //   requests/<id>   "forward to host" and "show me the diff" asks the host
@@ -25,6 +27,11 @@ const ACTIVE_MS = 60_000 // "active" for a minute after anything happens
 const HEARTBEAT_MS = 15_000
 const ONLINE_MS = 45_000
 const MAX_FEED = 400
+const MAX_FILE = 5_000_000 // characters of one shared diff
+const LOAD_FILES = 10 // fetch only the newest shared files
+const MANIFEST_URL = 'https://raw.githubusercontent.com/AviAvni/claude-session-share/main/.claude-plugin/plugin.json'
+const UPDATE_EVERY = 6 * 3_600_000
+const UPDATE_COMMAND = 'claude plugin marketplace update aviavni-plugins && claude plugin update session-share@aviavni-plugins'
 const RULES = [
   { path: 'events', read: 'view', write: 'owner' },
   { path: 'meta', read: 'view', write: 'owner' },
@@ -42,8 +49,10 @@ type Ev = {
   name?: string
   by?: string
   files?: FileChange[]
+  branch?: BranchInfo
   file?: string
   reqId?: string
+  asset?: { id: string; size: number }
 }
 type Qa = {
   id: string
@@ -68,6 +77,7 @@ type Req = {
   created: number
   updated: number
 }
+type SharedFile = { text: string; path?: string; error?: string }
 type Person = { id: string; name: string; role: 'host' | 'guest'; lastSeen: number }
 
 // ---- session state (module variables; the room itself survives a reload via SAVED) ----
@@ -103,6 +113,9 @@ const S = {
   onlineBefore: new Set<string>(),
   replyTo: '',
   firstRead: true,
+  files: new Map<string, SharedFile>(), // asset id -> its content, once fetched
+  latest: '', // newest plugin version published, when newer than this one
+  updateCheckedAt: 0,
 }
 
 function reset() {
@@ -129,6 +142,7 @@ function reset() {
     onlineBefore: new Set(),
     replyTo: '',
     firstRead: true,
+    files: new Map(),
     lastError: '',
   })
 }
@@ -187,6 +201,80 @@ async function patch($: any, collection: string, id: string, fields: object): Pr
   }
   return false
 }
+
+// ---- shared files: the artifact's asset store ----------------------------------------------
+
+/** Uploads text as a file in the room; the reason when the room does not take it. */
+async function uploadFile($: any, name: string, text: string): Promise<{ id: string; size: number } | { error: string }> {
+  try {
+    // Only this session's own scratchpad or working folder may be uploaded from.
+    const dir = (await $.session.info()).scratchpadDir
+    if (!dir) return { error: 'this session has no scratchpad' }
+    // The store takes .txt, not .diff.
+    const path = `${dir}/${name.replace(/^.*\//, '').replace(/[^A-Za-z0-9._-]/g, '_')}.diff.txt`
+    await $.fs.write(path, text)
+    const r = await $.tool.call({ tool: 'Artifact', action: 'publish', url: S.room, asset: true, file_path: path } as never)
+    const up = r.result?.asset_upload
+    if (typeof up?.id !== 'string') return { error: clip(String(r.deny || r.text || 'no asset id in the answer'), 200) }
+    return { id: up.id, size: Number(up.size_bytes ?? text.length) }
+  } catch (err) {
+    return { error: clip(String(err), 200) }
+  }
+}
+
+/** Fetches the newest shared files not read yet, so the panel and Claude have their content. */
+async function loadFiles($: any): Promise<boolean> {
+  const missing = S.events.filter(ev => ev.asset).slice(-LOAD_FILES).filter(ev => !S.files.has(ev.asset!.id))
+  for (const ev of missing) {
+    const id = ev.asset!.id
+    try {
+      const r = await $.tool.call({ tool: 'Artifact', action: 'read', url: S.room, path: id } as never)
+      const path = r.result?.asset_read?.path
+      if (typeof path !== 'string') throw new Error(String(r.deny || r.text || 'no file in the answer'))
+      S.files.set(id, { text: String(await $.fs.read(path)), path })
+    } catch (err) {
+      S.files.set(id, { text: '', error: clip(String(err), 160) })
+    }
+  }
+  return missing.length > 0
+}
+
+/** A diff event's content as Markdown, whether it is a file or (older rooms) inline text. */
+function diffMarkdown(ev: Ev, max: number): string {
+  if (!ev.asset) return clip(ev.text, max)
+  const f = S.files.get(ev.asset.id)
+  if (!f) return '_loading the file…_'
+  if (f.error) return `_Could not load the file here; open it from the room page: ${S.room}_`
+  const more = f.text.length > max ? `\n_Truncated.${f.path ? ` Full diff: \`${f.path}\`` : ' The full diff is on the room page.'}_` : ''
+  return `\`\`\`diff\n${clip(f.text, max)}\n\`\`\`${more}`
+}
+
+// ---- plugin updates ----------------------------------------------------------------------------
+
+/** Looks up the published version at most every few hours, and says so once per session when it is newer. */
+async function checkForUpdate($: any) {
+  const t = await now($)
+  if (S.updateCheckedAt && t - S.updateCheckedAt < UPDATE_EVERY) return
+  S.updateCheckedAt = t
+  try {
+    const known = (await $.store.get('update')) as { checkedAt: number; version: string } | undefined
+    let version = known?.version ?? ''
+    if (!known || t - known.checkedAt >= UPDATE_EVERY) {
+      const r = await $.http.fetch(MANIFEST_URL)
+      if (!r.ok) return
+      version = String(JSON.parse(r.text).version ?? '')
+      await $.store.set('update', { checkedAt: t, version })
+    }
+    if (!isNewer(version, VERSION) || S.latest === version) return
+    S.latest = version
+    $.ui.toast(updateLine(), { timeoutMs: 15_000 })
+    redraw($)
+  } catch {
+    // Offline or blocked: the next check tries again.
+  }
+}
+
+const updateLine = () => `session-share ${S.latest} is available (you have ${VERSION}). Update, then start a new session: ${UPDATE_COMMAND}`
 
 // ---- identity -------------------------------------------------------------------------------
 
@@ -257,6 +345,7 @@ async function tick($: any) {
       if (ev.kind === 'diff' && S.role === 'guest') notify($, `diff:${ev.seq}`, `Diff of ${ev.file} is in the room`)
     }
     if (S.events.length > MAX_FEED) S.events = S.events.slice(-MAX_FEED)
+    if (await loadFiles($)) changed = true
 
     for (const d of await since($, 'qa', 'updated', S.lastQaTs, 100)) {
       const q = { ...(d.data as Qa), id: d.id }
@@ -298,6 +387,7 @@ async function tick($: any) {
     if (!S.hostName) S.hostName = String((await readDocs($, { action: 'get', collection: 'meta', doc_id: 'room' }))[0]?.data?.host ?? '')
     if (changed) S.lastActivity = t
     S.firstRead = false
+    void checkForUpdate($)
   } catch (err) {
     S.lastError = clip(String(err), 200)
   } finally {
@@ -346,13 +436,33 @@ async function workingChanges($: any): Promise<FileChange[] | null> {
   return files
 }
 
+/** The branch, its last commit, and how it stands against its upstream and origin's default branch. */
+async function branchInfo($: any): Promise<BranchInfo | null> {
+  const git = async (...args: string[]): Promise<string> => {
+    const r = await $.process.run(['git', ...args]).catch(() => null)
+    return r?.exitCode === 0 ? r.stdout.trim() : ''
+  }
+  const b = parseBranch(await git('status', '--porcelain=v2', '--branch', '--untracked-files=no'))
+  if (!b) return null
+  const [subject, base] = await Promise.all([git('log', '-1', '--format=%s'), git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD')])
+  if (subject) b.subject = clip(redact(subject), 100)
+  if (base && b.name && base !== `origin/${b.name}`) {
+    const [commits, stat] = await Promise.all([git('rev-list', '--count', `${base}..HEAD`), git('diff', '--shortstat', `${base}...HEAD`)])
+    Object.assign(b, { base, commits: Number(commits) || 0, committed: parseShortstat(stat) })
+  }
+  return b
+}
+
 async function publishChanges($: any) {
-  const files = await workingChanges($)
+  const [files, branch] = await Promise.all([workingChanges($), branchInfo($)])
   if (!files) return
-  const key = changesKey(files)
+  const on = branch ? branchLine(branch) : ''
+  const key = `${on}|${changesKey(files)}`
   if (key === S.lastChangesKey) return
   S.lastChangesKey = key
-  await publish($, 'changes', files.length ? changesLine(files) : 'no uncommitted changes', { files: files.slice(0, 100) })
+  const line = files.length ? changesLine(files) : 'no uncommitted changes'
+  // The text carries the branch too, for the room page and older plugins.
+  await publish($, 'changes', on ? `${line} · on ${on}` : line, { files: files.slice(0, 100), ...(branch ? { branch } : {}) })
 }
 
 async function diffOf($: any, file: string): Promise<string> {
@@ -385,7 +495,7 @@ function digest(parent?: string): string {
     if (ev.kind === 'user') lines.push(`${ev.by || S.hostName || 'Host'}: ${t}`)
     else if (ev.kind === 'assistant') lines.push(`Host's Claude: ${t}`)
     else if (ev.kind === 'changes') lines.push(`  [working tree] ${t}: ${(ev.files ?? []).map(f => `${f.path} +${f.add} -${f.del}`).join(', ')}`)
-    else if (ev.kind === 'diff') lines.push(`  [diff of ${ev.file}]\n${clip(ev.text, 3000)}`)
+    else if (ev.kind === 'diff') lines.push(`  [diff of ${ev.file}]\n${diffMarkdown(ev, 3000)}`)
     else if (ev.kind === 'tool') lines.push(`  [tool ${ev.name}] ${t}`)
   }
   for (const q of [...S.qa.values()].filter(q => q.status === 'answered').slice(-8)) {
@@ -477,8 +587,20 @@ async function decide($: any, reqId: string, approve: boolean) {
       $.ui.toast(`${file} is not in the published changes; declined`)
       return
     }
-    const text = await diffOf($, file)
-    await publish($, 'diff', `\`\`\`diff\n${clip(text, 12000)}\n\`\`\``, { file, reqId: r.id })
+    if (S.paused) {
+      $.ui.toast('Publishing is paused; run /session-share resume, then approve.')
+      return
+    }
+    const text = clip(redact(await diffOf($, file)), MAX_FILE)
+    const up = text.trim() ? await uploadFile($, file, text) : { error: 'the diff is empty' }
+    if ('id' in up) {
+      S.files.set(up.id, { text })
+      await publish($, 'diff', `Diff of ${file}, uploaded as a file: open the room page to read it.`, { file, reqId: r.id, asset: up })
+    } else {
+      // A room made before 0.4.0 does not take files.
+      if (text.trim()) $.ui.toast(`Sent the diff as text; the upload failed: ${up.error}`)
+      await publish($, 'diff', `\`\`\`diff\n${clip(text, 7900)}\n\`\`\``, { file, reqId: r.id })
+    }
     await flush($)
     await patch($, 'requests', r.id, { status: 'done', updated: t })
     S.reqs.set(r.id, { ...r, status: 'done', updated: t })
@@ -587,7 +709,7 @@ async function runCommand($: any, args: string): Promise<string> {
       file_path: file,
       icon: 'chat',
       description: `Live room for ${S.me.name}'s Claude Code session.`,
-      capabilities: { db: { rules: RULES }, user: {} },
+      capabilities: { assets: {}, db: { rules: RULES }, user: {} },
     } as never)
     const url = /https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]+/.exec(String(r.text ?? ''))?.[0]
     if (!url) return `Could not create the room: ${clip(String(r.deny ?? r.text ?? ''), 400)}`
@@ -660,11 +782,11 @@ async function runCommand($: any, args: string): Promise<string> {
   if (sub === 'rooms') return rooms($, arg)
 
   if (sub === 'status' || sub === '') {
-    if (S.role === 'none') return `Not in a room.\n${HELP}`
+    if (S.role === 'none') return `Not in a room.\n${S.latest ? `${updateLine()}\n` : ''}${HELP}`
     await openPane($)
     const t = await now($)
     const online = S.people.filter(p => t - p.lastSeen < ONLINE_MS).map(p => p.name)
-    return `${S.role}${S.paused ? ' (paused)' : ''} of ${S.room}\nOnline: ${online.join(', ') || 'nobody yet'}${S.lastError ? `\nLast error: ${S.lastError}` : ''}`
+    return `${S.role}${S.paused ? ' (paused)' : ''} of ${S.room}\nOnline: ${online.join(', ') || 'nobody yet'}${S.lastError ? `\nLast error: ${S.lastError}` : ''}${S.latest ? `\n${updateLine()}` : ''}`
   }
 
   return HELP
@@ -684,6 +806,7 @@ export const register: Register = on => {
       Object.assign(S, { role: saved.role, room: saved.room, me: saved.me, hostName: saved.hostName, nextSeq: saved.nextSeq, paused: saved.paused, lastChangesKey: saved.lastChangesKey })
       startLoop($)
     }
+    void checkForUpdate($)
     return next(e)
   })
 
@@ -792,6 +915,7 @@ export const register: Register = on => {
           ))}
         </Text>
         {S.lastError ? <Text color="red">{S.lastError}</Text> : null}
+        {S.latest ? <Text color="yellow">⬆ {updateLine()}</Text> : null}
 
         {pending.map(r => (
           <Box flexDirection="column" borderStyle="round" borderColor="yellow">
@@ -811,10 +935,11 @@ export const register: Register = on => {
             if (ev.kind === 'note') return <Text dimColor>  — {ev.text}</Text>
             if (ev.kind === 'user') return <Markdown text={`**${ev.by || S.hostName || 'Host'}:** ${clip(ev.text, 1500)}`} />
             if (ev.kind === 'assistant') return <Markdown text={`**Claude:** ${clip(ev.text, 3000)}`} />
-            if (ev.kind === 'diff') return <Markdown text={`**Diff of \`${ev.file}\`** (approved by the host)\n\n${clip(ev.text, 6000)}`} />
+            if (ev.kind === 'diff') return <Markdown text={`**Diff of \`${ev.file}\`** (approved by the host)\n\n${diffMarkdown(ev, 6000)}`} />
             return (
               <Box flexDirection="column">
-                <Text dimColor>  ✎ {ev.text}</Text>
+                {ev.branch ? <Text dimColor>  ⎇ {branchLine(ev.branch)}</Text> : null}
+                <Text dimColor>  ✎ {ev.branch ? ev.text.split(' · on ')[0] : ev.text}</Text>
                 {(ev.files ?? []).slice(0, 12).map(f => (
                   <Box flexDirection="row">
                     <Text dimColor>

@@ -1,11 +1,12 @@
 {
   "name": "session-share",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Share a Claude Code session with teammates through a private claude.ai room: live panel, who's online, and questions each person's own Claude answers.",
   "author": {
     "name": "Avi Avni"
   },
   "license": "MIT",
+  "network": { "hosts": ["raw.githubusercontent.com"] },
   "types": "./types/index.d.ts",
   "repository": "https://github.com/AviAvni/claude-session-share",
   "homepage": "https://github.com/AviAvni/claude-session-share"

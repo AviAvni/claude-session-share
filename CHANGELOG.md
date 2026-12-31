@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- **Branch details** beside the changed files: branch name, commits to push and pull, what the
+  branch has committed on top of origin's default branch, and the last commit. Published again
+  when the branch or its commits change, not only when files do.
+- **Shared diffs are files:** an approved diff is uploaded to the room (redacted, up to 5 MB)
+  instead of being posted as text cut at 8,000 characters. Guests see it in the panel, their Claude
+  gets a local copy, and the room page links to it. Rooms created before 0.4.0 still get text.
+- **Update notice:** a notification, and a line in the panel and `status`, when a newer version is
+  published, with the commands to update. Checked at most every 6 hours.
+- Approving a diff while paused now waits for `resume` instead of dropping the diff.
+- The room page shows changed files, not only their count.
+
 ## 0.3.1
 
 - Fixed: joining or reading a room failed with "Can't open that room … unrecognized ArtifactData
